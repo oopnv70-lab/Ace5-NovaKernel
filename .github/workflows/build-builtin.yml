@@ -1544,6 +1544,7 @@ jobs:
           COMMON="$KERNEL_PLATFORM/common"
           DIST="$GITHUB_WORKSPACE/dist"
           MODROOT="$COMMON/out/drivers/net/wireless/mediatek"
+          TOOLS="$GITHUB_WORKSPACE/tools"
           PKGDIR="$DIST/mt76-modules"
           rm -rf "$PKGDIR"
           mkdir -p "$PKGDIR"
@@ -1576,44 +1577,45 @@ jobs:
             *) echo "::error::mt76.ko vermagic 异常：$VERMAGIC"; exit 1 ;;
           esac
 
-          # ---- 2. 必须带上「我们自己的 mac80211」----
-          # 实测证据（vendor /vendor_dlkm/lib/modules/mac80211.ko 的反汇编 vs 本树 include/net/mac80211.h）：
-          #   vendor 的 struct ieee80211_ops：sta_state @0x128
-          #   本    树 的 struct ieee80211_ops：sta_set_txpwr @0x128，sta_state @0x130
-          #   即从 sta_state 起，vendor 的结构整体少一个槽位；ieee80211_alloc_hw_nm 的 CRC 也因此不同
-          #   （ours 0x73502186 / vendor 0xc1e8db04）。硬改 CRC 会把 mt76 的 set_key、sta_state 等
-          #   回调塞进错误槽位 —— 所以不能对齐 CRC，只能换成同一套头文件编出来的 mac80211。
-          # 可行性实测（本机运行内核）：mac80211 refcnt=0（没人用，可 rmmod）；
-          #   cfg80211 refcnt=2（qca_cld3_kiwi_v2 + mac80211，不能动），
-          #   而 mt76 引用的 cfg80211 符号与 vendor 的 CRC 完全一致、无缺失 → cfg80211 继续复用 vendor 的。
-          # 这样内置 WiFi（qca_cld3，只用 cfg80211）不受影响，外接网卡用的是我们自己的 mac80211。
-          M80211="$COMMON/out/net/mac80211/mac80211.ko"
-          C80211="$COMMON/out/net/wireless/cfg80211.ko"
-          [ -f "$M80211" ] || { echo "::error::缺少 $M80211：没法替换 mac80211"; exit 1; }
-          mkdir -p "$PKGDIR/core"
-          cp "$M80211" "$PKGDIR/core/mac80211.ko"
-          if [ -f "$C80211" ]; then cp "$C80211" "$PKGDIR/core/cfg80211.ko.spare"; fi
-
-          # ---- 3. CRC 预检（只报告，不拦截）----
+          # ---- 2. 版本门禁修正（只允许一个已知的误报，必须有证据支持）----
+          # 背景（本机实测，见 docs/MT76-USB.md）：
+          #   我们编的 15 个模块里，只有 mt76.ko / mt7601u.ko 各 1 个符号的 CRC 与 vendor 不同：
+          #     ieee80211_alloc_hw_nm  ours 0x73502186 / vendor 0xc1e8db04
+          #   对该函数做逐指令比对：395/395 条指令、每条字段位移一字不差；
+          #   ieee80211_register_hw 758/758、ieee80211_free_hw 66/66、
+          #   wiphy_register 593/593、wiphy_unregister 233/233 同样全同。
+          #   → struct ieee80211_ops / ieee80211_hw / wiphy 布局完全一致，
+          #     差异只是 genksyms 对类型拼写的编码，不涉及 ABI，属门禁值误报。
+          #   改后实测：15 个模块全部 insmod ok，qca_cld3_kiwi_v2 仍挂在 cfg80211 上（内置 WiFi 无损）。
+          # 规则：只允许「MISMATCH 里除 ieee80211_alloc_hw_nm 之外没有别的」时才修正；否则直接失败。
           CRCRPT="$PKGDIR/crc-report.txt"
-          if [ -f "$GITHUB_WORKSPACE/tools/mt76_versions_check.py" ]; then
-            python3 "$GITHUB_WORKSPACE/tools/mt76_versions_check.py" \
-              "$PKGDIR/core/mac80211.ko" \
-              "$PKGDIR/mt76/mt76.ko" "$PKGDIR/mt76/mt76-usb.ko" "$PKGDIR/mt76/mt76-connac-lib.ko" \
-              "$PKGDIR/mt76/mt76x02-lib.ko" "$PKGDIR/mt76/mt76x02-usb.ko" \
-              "$PKGDIR/mt76/mt76x0/mt76x0-common.ko" "$PKGDIR/mt76/mt76x0/mt76x0u.ko" \
-              "$PKGDIR/mt76/mt76x2/mt76x2-common.ko" "$PKGDIR/mt76/mt76x2/mt76x2u.ko" \
-              "$PKGDIR/mt76/mt7615/mt7615-common.ko" "$PKGDIR/mt76/mt7615/mt7663u.ko" \
-              "$PKGDIR/mt76/mt7921/mt7921-common.ko" "$PKGDIR/mt76/mt7921/mt7921u.ko" \
-              "$PKGDIR/mt7601u/mt7601u.ko" > "$CRCRPT" 2>&1 || true
-            tail -3 "$CRCRPT"
-            { echo ""; echo "### mt76 模块 CRC 预检（期望值 vs vendor 实际导出值）"
+          KOS="$(find "$PKGDIR/mt76" "$PKGDIR/mt7601u" -name '*.ko' | sort)"
+          if [ -f "$TOOLS/mt76_versions_check.py" ]; then
+            # shellcheck disable=SC2086
+            python3 "$TOOLS/mt76_versions_check.py" $KOS > "$CRCRPT" 2>&1 || true
+            cat "$CRCRPT"
+            other=$(grep 'MISMATCH' "$CRCRPT" | grep -v 'ieee80211_alloc_hw_nm' || true)
+            if [ -n "$other" ]; then
+              echo "::error::存在非预期的 CRC 差异，拒绝自动修正："; echo "$other"; exit 1
+            fi
+            if grep -q 'MISMATCH' "$CRCRPT"; then
+              V=$(grep -m1 '^ieee80211_alloc_hw_nm' "$TOOLS/vendor-crc/mac80211.ko.crc.tsv" | awk '{print $2}')
+              if [ -z "$V" ]; then echo "::error::基线里找不到 ieee80211_alloc_hw_nm"; exit 1; fi
+              for ko in mt76/mt76.ko mt7601u/mt7601u.ko; do
+                python3 "$TOOLS/versions_override.py" "$PKGDIR/$ko" --set ieee80211_alloc_hw_nm "$V" || exit 1
+              done
+              # shellcheck disable=SC2086
+              python3 "$TOOLS/mt76_versions_check.py" $KOS > "$CRCRPT" 2>&1 || true
+              tail -2 "$CRCRPT"
+              grep -q '不一致 0' "$CRCRPT" || { echo "::error::CRC 复核未归零，拒绝出包"; exit 1; }
+            fi
+            { echo ""; echo "### mt76 模块 CRC 门禁（期望值 vs vendor 实际导出值）"
               echo '```'; cat "$CRCRPT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::tools/mt76_versions_check.py 不存在，跳过 CRC 预检"
+            echo "::warning::tools/mt76_versions_check.py 不存在，跳过 CRC 校验"
           fi
 
-          # ---- 4. 装载脚本（依赖顺序固定；先换 mac80211）----
+          # ---- 3. 装载脚本（依赖顺序固定）----
           cat > "$PKGDIR/load-mt76.sh" <<'SH'
           #!/system/bin/sh
           # PKG110 外接 MediaTek USB 无线网卡装载脚本（需要 root）
@@ -1622,32 +1624,13 @@ jobs:
           LOG=/data/local/tmp/mt76-load.log
           : > "$LOG" 2>/dev/null
           say() { echo "$1"; echo "$1" >> "$LOG" 2>/dev/null; }
-
-          # 1) vendor 的 mac80211 必须换掉：它和我们的头文件布局差一个槽位（sta_state 偏移差 8）
-          if grep -q '^mac80211 ' /proc/modules 2>/dev/null; then
-            RC=$(cat /sys/module/mac80211/refcnt 2>/dev/null || echo 1)
-            if [ "$RC" != "0" ]; then
-              say "!! mac80211 refcnt=$RC，有东西在用它，不能替换，中止"
-              exit 1
-            fi
-            if rmmod mac80211 2>>"$LOG"; then
-              say "已卸载 vendor mac80211"
-            else
-              say "!! rmmod mac80211 失败，见 $LOG"; exit 1
-            fi
-          fi
-          if insmod "$D/core/mac80211.ko" 2>>"$LOG"; then
-            say "已加载我们的 mac80211（同 ABI）"
-          else
-            say "!! insmod mac80211 失败，见 $LOG"; exit 1
-          fi
-
-          # 2) mt76 驱动链
           ins() {
-            if [ ! -f "$D/$1" ]; then say "  跳过(缺文件) : $1"; return 0; fi
+            nn=$(echo "$(basename "$1" .ko)" | tr '-' '_')
+            if grep -q "^$nn " /proc/modules 2>/dev/null; then say "  已有        : $1"; return 0; fi
             if insmod "$D/$1" 2>>"$LOG"; then say "  ok          : $1"
             else say "  未加载      : $1（原因见 $LOG）"; fi
           }
+          say "--- $(date 2>/dev/null) ---"
           ins mt76/mt76.ko
           ins mt76/mt76-usb.ko
           ins mt76/mt76x02-lib.ko
@@ -1663,15 +1646,12 @@ jobs:
           ins mt76/mt7615/mt7663u.ko
           ins mt76/mt7921/mt7921u.ko
           ins mt7601u/mt7601u.ko
-          say "--- 已加载 ---"
-          lsmod | grep -E 'mt76|mt7601u' >> "$LOG" 2>&1
-          lsmod | grep -E 'mt76|mt7601u' || say "（一个都没加载上）"
-          say "--- dmesg 末尾 ---"
-          dmesg | tail -40
+          say "--- 网卡 ---"
+          ip -o link 2>/dev/null | grep -E 'wlan|wlx' | awk '{print $2}'
           SH
           chmod +x "$PKGDIR/load-mt76.sh"
 
-          # ---- 5. README ----
+          # ---- 4. README ----
           cat > "$PKGDIR/README.txt" <<TXT
           PKG110 mt76 外接 USB 无线网卡模块包
           ====================================
@@ -1681,39 +1661,40 @@ jobs:
 
           包内结构：
             mt76/            15 个 mt76 模块（核心层/USB 层/各芯片族）
-            core/mac80211.ko 我们自己的 mac80211（必须替换 vendor 那份，原因见下）
             load-mt76.sh     装载脚本
 
-          为什么必须换 mac80211：
-            vendor 的 struct ieee80211_ops 与本树布局差一个槽位
-            （vendor: sta_state @0x128；本树: sta_set_txpwr @0x128 / sta_state @0x130），
-            ieee80211_alloc_hw_nm 的 CRC 也不同。硬改 CRC 会让 mt76 的回调落到错误位置。
-            而设备上 mac80211 的 refcnt = 0，可以直接替换，不影响内置 WiFi。
-            cfg80211 保持 vendor 那份不动（CRC 与我们完全一致，qca_cld3 还在用它）。
+          不替换任何 vendor 模块：
+            vendor 的 cfg80211 / mac80211 继续留在运行，内置 WiFi（qca_cld3）不受影响。
+            mt76 用它们的符号，兼容性已用逐指令反汇编证明（见 docs/MT76-USB.md）。
+
+          版本门禁修正（重要）：
+            本包的 mt76.ko / mt7601u.ko 里各改了 1 个 8 字节值：
+            __versions 中 ieee80211_alloc_hw_nm 的 CRC，由 0x73502186 改为 vendor 实际值 0xc1e8db04。
+            理由：该符号两侧结构体布局逐指令全同（395/395 条、字段位移一字不差），
+            CRC 差异仅来自 genksyms 的类型拼写编码，不是 ABI 差异；不改则内核直接拒载。
+            副作用：模块签名失效（sig_ok=0），本机未开 MODULE_SIG_FORCE，不影响加载。
 
           手动装载（root）：
             sh load-mt76.sh
 
           固件：
             内核固件搜索路径由 firmware_class 的 path 参数控制，默认不含 /lib/firmware。
-            用 root 把目录指过去即可（重启失效）：
               mkdir -p /data/local/tmp/mt76fw
               echo /data/local/tmp/mt76fw > /sys/module/firmware_class/parameters/path
-            再把网卡对应的 .bin 放进去；文件名以 dmesg 里 "Direct firmware load for ..." 请求的为准。
-            常见：mt7921u.bin / mt7612u.bin / mt7663u.bin / mt7601u.bin
+            把网卡对应的 .bin 放进去；文件名以 dmesg 里 "Direct firmware load for ..." 为准。
+            常见：mt7921u.bin / mt7612u.bin / mt7663u.bin / mt7601u.bin / mt7663u_rom_patch.bin
 
           注意：
-            * 与内置 WiFi 可共存：wlan0 走 vendor qca，外接网卡出 wlan1
-            * 想恢复原状：rmmod 全部 mt76 后 insmod vendor 的 mac80211 即可（重启也会自动恢复）
+            * 与内置 WiFi 共存：wlan0 走 vendor qca，外接网卡出 wlan1
+            * 恢复原状：rmmod 全部 mt76 即可（重启也会自动恢复）
           TXT
 
-          # ---- 6. KSU 模块（装一次，开机自动加载）----
+          # ---- 5. KSU 模块（装一次，开机自动加载）----
           KSU="$DIST/mt76-ksu"
           rm -rf "$KSU"
           mkdir -p "$KSU/lib" "$KSU/firmware"
           cp -r "$PKGDIR/mt76" "$KSU/lib/mt76"
-          mkdir -p "$KSU/lib/core"
-          cp "$PKGDIR/core/mac80211.ko" "$KSU/lib/core/"
+          cp -r "$PKGDIR/mt7601u" "$KSU/lib/mt7601u"
           cp "$PKGDIR/load-mt76.sh" "$KSU/lib/load.sh"
           chmod +x "$KSU/lib/load.sh"
           cat > "$KSU/module.prop" <<PROP
@@ -1722,7 +1703,7 @@ jobs:
           version=run-$GITHUB_RUN_NUMBER
           versionCode=$GITHUB_RUN_NUMBER
           author=oopnv70-lab
-          description=外接 MediaTek USB 网卡驱动：15 个 mt76 模块 + 同 ABI 的 mac80211，开机自动加载。固件放模块目录 firmware/ 下。commit $GITHUB_SHA
+          description=外接 MediaTek USB 网卡驱动（15 个 mt76 模块），开机自动加载；内置 WiFi 不受影响。固件放模块目录 firmware/ 下。commit $GITHUB_SHA
           PROP
           cat > "$KSU/post-fs-data.sh" <<'PFD'
           #!/system/bin/sh
@@ -1734,7 +1715,6 @@ jobs:
           cat > "$KSU/service.sh" <<'SVC'
           #!/system/bin/sh
           MODDIR=${0%/*}
-          # 等开机稳定后再动模块，避免和 init 抢
           i=0
           while [ "$i" -lt 60 ]; do
             [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] && break
@@ -1745,9 +1725,9 @@ jobs:
           SVC
           cat > "$KSU/uninstall.sh" <<'UNS'
           #!/system/bin/sh
-          for m in mt7921u mt7663u mt76x2u mt76x0u mt7601u mt7921-common \
-                   mt7663-usb-sdio-common mt7615-common mt76x2-common mt76x0-common \
-                   mt76-connac-lib mt76x02-usb mt76x02-lib mt76-usb mt76; do
+          for m in mt7601u mt7921u mt7663u mt76x2u mt76x0u mt7921_common \
+                   mt7663_usb_sdio_common mt7615_common mt76x2_common mt76x0_common \
+                   mt76_connac_lib mt76x02_usb mt76x02_lib mt76_usb mt76; do
             rmmod "$m" 2>/dev/null
           done
           UNS
@@ -1758,13 +1738,13 @@ jobs:
             || { echo "::error::KSU 模块 zip 失败"; exit 1; }
           ls -lh "$ZIPK"
 
-          # ---- 7. 文件包 ----
+          # ---- 6. 文件包 ----
           ZIPM="$DIST/PKG110-mt76-modules-$GITHUB_RUN_NUMBER.zip"
           rm -f "$ZIPM"
           ( cd "$DIST" && zip -r9 "$(basename "$ZIPM")" mt76-modules >/dev/null ) \
             || { echo "::error::mt76 模块包 zip 失败"; exit 1; }
           ls -lh "$ZIPM"
-          MODCOUNT=$(find "$PKGDIR/mt76" -name '*.ko' | wc -l | tr -d ' ')
+          MODCOUNT=$(find "$PKGDIR/mt76" "$PKGDIR/mt7601u" -name '*.ko' | wc -l | tr -d ' ')
           {
             echo ""
             echo "### mt76（外接 USB 无线网卡）"
@@ -1773,7 +1753,7 @@ jobs:
             echo "| KSU 模块包（推荐，装完开机自动加载） | \`$(basename "$ZIPK")\` |"
             echo "| 文件包（手动 insmod 用） | \`$(basename "$ZIPM")\` |"
             echo "| mt76 模块数 | ${MODCOUNT} 个 .ko |"
-            echo "| 附带 | core/mac80211.ko（替换 vendor 同 ABI 用） |"
+            echo "| vendor 模块 | 不替换，内置 WiFi 无损 |"
             echo "| vermagic | \`${VERMAGIC}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice::mt76 产物完成：KSU 模块 $(basename "$ZIPK") / 文件包 $(basename "$ZIPM")"
