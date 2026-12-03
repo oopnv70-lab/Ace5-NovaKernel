@@ -746,6 +746,32 @@ jobs:
           else
             scripts/config --file out/.config -d BBG
           fi
+          # ---- mt76 全套（外接 USB 无线网卡用，不是给本机内置 WiFi）----
+          # **必须全部 =m，不能 =y**，这是硬约束，三条都要同时成立：
+          #   ① mt76 在链接期依赖 cfg80211 / mac80211 的符号。本机这两个跑的是
+          #      vendor 侧模块（/vendor_dlkm/lib/modules/{cfg80211,mac80211}.ko，
+          #      /proc/modules 里是 Live）。把 mt76 编成 =y，vmlinux 链接期就拿到
+          #      undefined cfg80211_* / ieee80211_*，直接链接失败。
+          #   ② 若为了能链接把 cfg80211 也编成 =y，vmlinux 自带 cfg80211 符号后，
+          #      boot 时 vendor 的 cfg80211.ko 会因符号重复而加载失败 →
+          #      qca_cld3_kiwi_v2 起不来 → 内置 WiFi（wlan0）全断。
+          #   ③ 所以只出 .ko：运行时复用系统已经加载的 vendor cfg80211/mac80211，
+          #      插上 USB 网卡后按依赖顺序 insmod（模块包随产物一起发布）。
+          scripts/config --file out/.config -m CFG80211
+          scripts/config --file out/.config -m MAC80211
+          # WLAN_VENDOR_MEDIATEK 是 bool 厂商总开关，=y 只表示「允许提问」，
+          # 不编任何代码；不给 y 的话 mediatek/Kconfig 整个不会被 source 进来。
+          scripts/config --file out/.config -e WLAN_VENDOR_MEDIATEK
+          # 只开 U（USB）变体：本机没有 PCIe 插槽、也没有可焊的 SDIO 触点，
+          # 外接网卡只可能走 USB。（MT76_CORE / MT76_USB / MT76x02_LIB /
+          # MT76x02_USB / MT76_CONNAC_LIB / MT76x0_COMMON / MT76x2_COMMON /
+          # MT7615_COMMON / MT7663_USB_SDIO_COMMON / MT7921_COMMON 都是无 prompt
+          # 的隐藏项，由下面这些可见项 select 出来，不用也不该手动设。）
+          scripts/config --file out/.config -m MT76x0U
+          scripts/config --file out/.config -m MT76x2U
+          scripts/config --file out/.config -m MT7663U
+          scripts/config --file out/.config -m MT7921U
+          scripts/config --file out/.config -m MT7601U
 
           # ---- 让 kernel release 精确等于 stock，否则 vendor 模块全部拒绝加载 ----
           # 内核 check_modinfo() 逐字节比较 vermagic；不匹配就 -ENOEXEC，
@@ -787,6 +813,30 @@ jobs:
             echo "::error::CONFIG_KSU 不是 y，KSU 不会被编进内核"
             exit 1
           fi
+          # ---- mt76 配置硬校验 ----
+          # olddefconfig 会把「依赖不满足」的 =m 静默降级成未设置（不报错、不提示），
+          # 结果就是「构建全绿、包里没有 .ko」。所以这里逐项断言，不许静默通过。
+          mt76_need_m() {
+            for s in "$@"; do
+              if ! grep -q "^CONFIG_${s}=m" out/.config; then
+                echo "::error::CONFIG_${s} 不是 m（实际：$(grep -m1 "^CONFIG_${s}=" out/.config || echo 未设置)）"
+                exit 1
+              fi
+            done
+          }
+          mt76_need_m CFG80211 MAC80211 \
+                       MT76_CORE MT76_USB MT76x02_LIB MT76x02_USB MT76_CONNAC_LIB \
+                       MT76x0_COMMON MT76x2_COMMON MT7615_COMMON MT7663_USB_SDIO_COMMON MT7921_COMMON \
+                       MT76x0U MT76x2U MT7663U MT7921U MT7601U
+          grep -q '^CONFIG_WLAN_VENDOR_MEDIATEK=y' out/.config || {
+            echo "::error::CONFIG_WLAN_VENDOR_MEDIATEK 不是 y：mediatek/Kconfig 不会被引入，mt76 根本不参与编译"
+            exit 1; }
+          # 反方向也要断言：CFG80211 / MAC80211 绝不能是 y，否则顶掉 vendor 模块、内置 WiFi 必挂。
+          if grep -q '^CONFIG_CFG80211=y' out/.config || grep -q '^CONFIG_MAC80211=y' out/.config; then
+            echo "::error::CFG80211/MAC80211 变成 =y 了：会顶掉 vendor 的 cfg80211.ko/mac80211.ko，内置 WiFi 必挂"
+            exit 1
+          fi
+          echo "::notice::mt76 配置确认：CFG80211/MAC80211 + 15 个 mt76 项均为 =m，厂商开关为 y"
 
           # KSU 的 Makefile 里：
           #   KSU_UAPI_INC := $(objtree)/usr/include
@@ -880,6 +930,16 @@ jobs:
           fi
           echo "::notice::KSU 已链入内核（包名 ${PKG_N} 处 / 符号 ${SYM_N} 个）"
 
+          # ---- mt76 / cfg80211 必须都留在模块里，绝不能进 Image ----
+          # 只看 vmlinux：如果 wiphy_register 或 mt76_alloc_device 成了全局函数，
+          # 说明对应驱动被编成 =y，boot 时 vendor 的同名 .ko 会加载失败 → WiFi 挂。
+          for sym in wiphy_register mt76_alloc_device; do
+            if nm "$COMMON/out/vmlinux" 2>/dev/null | grep -qE " [tT] ${sym}\$"; then
+              echo "::error::vmlinux 里出现 ${sym}：该驱动被编成 =y，会顶掉 vendor 模块（内置 WiFi 必挂）"
+              exit 1
+            fi
+          done
+          echo "::notice::wiphy_register / mt76_alloc_device 都不在 vmlinux（确认都在模块里）"
           # ---- release 硬校验：必须与 stock 完全一致，否则 vendor 模块全拒 ----
           BANNER=$(strings "$COMMON/out/vmlinux" | grep -m1 '^Linux version ' || true)
           REL=$(printf '%s' "$BANNER" | awk '{print $3}')
@@ -1377,9 +1437,144 @@ jobs:
             echo "| 包 | \`$(basename "$ZIP")\` |"
             echo "| 大小 | $(du -h "$ZIP" | cut -f1) |"
             echo "| 刷写方式 | AnyKernel3（split_boot/flash_boot，不改 ramdisk，只写活动槽 boot，刷后回读比对 md5） |"
-            echo "| 设备校验 | PKG110 / oneplus_ace5 |"
+            echo "| 设备校验 | 已关闭（do.devicecheck=0）：不做机型属性比对，只做分区层面自检 |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice::AnyKernel3 打包完成：$(basename "$ZIP")"
+
+      # ---------------------------------------------------------------------
+      # mt76 模块单独成包，**不塞进 AnyKernel3 zip**
+      # 理由：刷写路径（split_boot → flash_boot → 回读校验）保持一个字节都不动。
+      # 为了「顺手带模块」而改刷机脚本，是拿已经验证过的刷入流程去换便利，不划算。
+      # 模块本来就是 insmod 用的，跟刷 boot 是两个独立动作。
+      # ---------------------------------------------------------------------
+      - name: 打包 mt76 模块包（外接 USB 无线网卡）
+        run: |
+          set -uo pipefail
+          COMMON="$KERNEL_PLATFORM/common"
+          DIST="$GITHUB_WORKSPACE/dist"
+          MODROOT="$COMMON/out/drivers/net/wireless/mediatek"
+          PKGDIR="$DIST/mt76-modules"
+          rm -rf "$PKGDIR"
+          mkdir -p "$PKGDIR"
+          if [ ! -d "$MODROOT" ]; then
+            echo "::error::找不到 $MODROOT：mt76 没参与编译"; exit 1
+          fi
+          ( cd "$MODROOT" && find . -type f -name '*.ko' -print0 \
+              | while IFS= read -r -d '' f; do
+                  mkdir -p "$PKGDIR/$(dirname "$f")"
+                  cp "$f" "$PKGDIR/$f"
+                done )
+          # 15 个必须一个不少（少一个就是 olddefconfig 静默降级了某个 =m）
+          miss=0
+          for want in mt76/mt76.ko mt76/mt76-usb.ko mt76/mt76x02-lib.ko mt76/mt76x02-usb.ko \
+                      mt76/mt76-connac-lib.ko \
+                      mt76/mt76x0/mt76x0-common.ko mt76/mt76x0/mt76x0u.ko \
+                      mt76/mt76x2/mt76x2-common.ko mt76/mt76x2/mt76x2u.ko \
+                      mt76/mt7615/mt7615-common.ko mt76/mt7615/mt7663-usb-sdio-common.ko \
+                      mt76/mt7615/mt7663u.ko \
+                      mt76/mt7921/mt7921-common.ko mt76/mt7921/mt7921u.ko \
+                      mt7601u/mt7601u.ko; do
+            [ -f "$PKGDIR/$want" ] || { echo "::error::模块包里缺少 $want"; miss=1; }
+          done
+          [ "$miss" -eq 0 ] || exit 1
+          MODCOUNT=$(find "$PKGDIR" -name '*.ko' | wc -l | tr -d ' ')
+          # vermagic 必须与本次 Image 一致（我们把 setlocalversion 固定成 stock 串，
+          # 所以同一 run 出的 Image 与 .ko 的 vermagic 是同一个字符串）。
+          VERMAGIC=$(strings "$PKGDIR/mt76/mt76.ko" | grep -m1 '^vermagic=' || true)
+          echo "vermagic: $VERMAGIC"
+          case "$VERMAGIC" in
+            *6.1.141-android14-11*) echo "::notice::mt76.ko vermagic 的 KMI 段正确" ;;
+            *) echo "::error::mt76.ko vermagic 异常：$VERMAGIC"; exit 1 ;;
+          esac
+          cat > "$PKGDIR/load-mt76.sh" <<'SH'
+          #!/system/bin/sh
+          # PKG110 mt76 外接 USB 无线网卡装载脚本（需要 root）
+          # 用法：sh /data/local/tmp/mt76-modules/load-mt76.sh
+          # 依赖顺序固定：core -> usb 层 -> 芯片族公共层 -> 具体芯片
+          D=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+          [ -n "$D" ] || D=/data/local/tmp/mt76-modules
+          ins() {
+            if [ ! -f "$D/$1" ]; then echo "  跳过(缺文件) : $1"; return 0; fi
+            if insmod "$D/$1" 2>/dev/null; then echo "  ok          : $1"
+            else echo "  未加载      : $1（已加载/依赖未满足，原因见 dmesg）"; fi
+          }
+          ins mt76/mt76.ko
+          ins mt76/mt76-usb.ko
+          ins mt76/mt76x02-lib.ko
+          ins mt76/mt76x02-usb.ko
+          ins mt76/mt76-connac-lib.ko
+          ins mt76/mt76x0/mt76x0-common.ko
+          ins mt76/mt76x2/mt76x2-common.ko
+          ins mt76/mt7615/mt7615-common.ko
+          ins mt76/mt7615/mt7663-usb-sdio-common.ko
+          ins mt76/mt7921/mt7921-common.ko
+          ins mt76/mt76x0/mt76x0u.ko
+          ins mt76/mt76x2/mt76x2u.ko
+          ins mt76/mt7615/mt7663u.ko
+          ins mt76/mt7921/mt7921u.ko
+          ins mt7601u/mt7601u.ko
+          echo "--- 已加载的 mt76 相关模块 ---"
+          lsmod | grep -E 'mt76|mt7601u' || echo "（一个都没加载上）"
+          echo "--- dmesg 末尾 40 行 ---"
+          dmesg | tail -40
+          SH
+          chmod +x "$PKGDIR/load-mt76.sh"
+          cat > "$PKGDIR/README.txt" <<TXT
+          PKG110 mt76 外接 USB 无线网卡模块包
+          ====================================
+          构建 run   : $GITHUB_RUN_NUMBER
+          内核源码   : $KSU_REF / $(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD 2>/dev/null || echo unknown)
+          模块 vermagic : $VERMAGIC
+
+          这批文件是**内核模块（.ko）**，不是编进 Image 的内核代码。
+
+          为什么不编进 Image：
+            mt76 在链接期依赖 cfg80211 / mac80211。本机这两个由 vendor 侧
+            /vendor_dlkm/lib/modules/{cfg80211,mac80211}.ko 提供，开机就已经加载。
+            把 mt76 编成 =y 会链接失败；把 cfg80211 也编成 =y 会顶掉 vendor 模块，
+            内置 WiFi（qca_cld3_kiwi_v2）直接熄火。所以只出 .ko，运行时复用
+            系统已有的 cfg80211/mac80211。
+
+          用法（需要 root）：
+            1) 把本包解到 /data/local/tmp:
+                 adb push PKG110-mt76-modules-$GITHUB_RUN_NUMBER.zip /data/local/tmp/
+                 adb shell "cd /data/local/tmp && unzip -o PKG110-mt76-modules-$GITHUB_RUN_NUMBER.zip"
+            2) 刷完本次内核后（同一 run），执行：
+                 adb shell "su -c 'sh /data/local/tmp/mt76-modules/load-mt76.sh'"
+            3) 看 dmesg 末尾有没有 mt76 的 probe 日志
+
+          固件（这一步最容易踩坑）：
+            mt76 只提供驱动，芯片固件要从 /vendor/firmware 或 /lib/firmware 读。
+            常见文件名：mt7601u.bin / mt7612u.bin / mt7663u.bin / mt7663_offload.bin /
+            mt7921u.bin（或 WIFI_RAM_CODE_MT7922_1.bin）。
+            如果 dmesg 报 "Direct firmware load for ... failed"，就是缺固件，
+            把对应 .bin 放到 /vendor/firmware/ 下（需要 root + 可写 vendor）再 insmod。
+
+          注意：
+            * 必须刷入**本次 run 的内核**后再 insmod，vermagic 才一致
+            * 与内置 WiFi 可共存，互不冲突
+            * 若 dmesg 出现 "disagrees about version of symbol xxx"，说明我们的
+              CRC 和 vendor 的 cfg80211/mac80211 不一致，把 dmesg 发回来，按 vendor
+              实际导出值对齐（已准备好提取工具，见仓库 tools/crc_dump.py）
+          TXT
+          sed -i "s|$VERMAGIC_SAFE|$VERMAGIC|g" "$PKGDIR/README.txt" 2>/dev/null || true
+          ZIPM="$DIST/PKG110-mt76-modules-$GITHUB_RUN_NUMBER.zip"
+          rm -f "$ZIPM"
+          ( cd "$DIST" && zip -r9 "$(basename "$ZIPM")" mt76-modules >/dev/null ) \
+            || { echo "::error::mt76 模块包 zip 失败"; exit 1; }
+          ls -lh "$ZIPM"
+          {
+            echo ""
+            echo "### mt76 模块包（外接 USB 无线网卡）"
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 包 | \`$(basename "$ZIPM")\` |"
+            echo "| 模块数 | ${MODCOUNT} 个 .ko |"
+            echo "| vermagic | \`${VERMAGIC}\` |"
+            echo "| 装载方式 | 解包后 \`sh load-mt76.sh\`（root） |"
+            echo "| 形态 | 只出 .ko，不编进 Image；运行时复用 vendor cfg80211/mac80211 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::mt76 模块包完成：$(basename "$ZIPM")（${MODCOUNT} 个 .ko）"
 
       - name: 上传产物
         if: always()
