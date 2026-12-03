@@ -1568,6 +1568,25 @@ jobs:
             [ -f "$PKGDIR/$want" ] || { echo "::error::模块包里缺少 $want"; miss=1; }
           done
           [ "$miss" -eq 0 ] || exit 1
+          # ---- CRC 预检：我们模块「期望」的 cfg80211/mac80211 符号 CRC 与 vendor 基线是否一致 ----
+          # 不一致的话设备上 insmod 会直接报 "disagrees about version of symbol xxx"，
+          # 这里提前算出来写进包里，不用等设备 dmesg。只报告，不拦截构建。
+          CRCRPT="$PKGDIR/crc-report.txt"
+          if [ -f "$GITHUB_WORKSPACE/tools/mt76_versions_check.py" ]; then
+            python3 "$GITHUB_WORKSPACE/tools/mt76_versions_check.py" \
+              "$PKGDIR/mt76/mt76.ko" "$PKGDIR/mt76/mt76-usb.ko" "$PKGDIR/mt76/mt76-connac-lib.ko" \
+              "$PKGDIR/mt76/mt76x02-lib.ko" "$PKGDIR/mt76/mt76x02-usb.ko" \
+              "$PKGDIR/mt76/mt76x0/mt76x0-common.ko" "$PKGDIR/mt76/mt76x0/mt76x0u.ko" \
+              "$PKGDIR/mt76/mt76x2/mt76x2-common.ko" "$PKGDIR/mt76/mt76x2/mt76x2u.ko" \
+              "$PKGDIR/mt76/mt7615/mt7615-common.ko" "$PKGDIR/mt76/mt7615/mt7663u.ko" \
+              "$PKGDIR/mt76/mt7921/mt7921-common.ko" "$PKGDIR/mt76/mt7921/mt7921u.ko" \
+              "$PKGDIR/mt7601u/mt7601u.ko" > "$CRCRPT" 2>&1 || true
+            tail -3 "$CRCRPT"
+            { echo ""; echo "### mt76 模块 CRC 预检（我们期望值 vs vendor 实际导出值）"
+              echo '```'; cat "$CRCRPT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::tools/mt76_versions_check.py 不存在，跳过 CRC 预检"
+          fi
           MODCOUNT=$(find "$PKGDIR" -name '*.ko' | wc -l | tr -d ' ')
           # vermagic 必须与本次 Image 一致（我们把 setlocalversion 固定成 stock 串，
           # 所以同一 run 出的 Image 与 .ko 的 vermagic 是同一个字符串）。
