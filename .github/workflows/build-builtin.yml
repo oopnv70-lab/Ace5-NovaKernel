@@ -809,21 +809,55 @@ jobs:
           #      qca_cld3_kiwi_v2 起不来 → 内置 WiFi（wlan0）全断。
           #   ③ 所以只出 .ko：运行时复用系统已经加载的 vendor cfg80211/mac80211，
           #      插上 USB 网卡后按依赖顺序 insmod（模块包随产物一起发布）。
-          scripts/config --file out/.config -m CFG80211
-          scripts/config --file out/.config -m MAC80211
+          # 注意：**这里不能用 scripts/config 设 MT76x0U / MT76x2U**。
+          # scripts/config 第 66 行是 `ARG="$(echo $ARG | tr a-z A-Z)"`，会把符号名全大写；
+          # Kconfig 符号**区分大小写**，写进去的 CONFIG_MT76X0U 是未知符号，
+          # olddefconfig 会静默丢掉 → MT76x0U 没启用 → 靠它 select 的 MT76x02_LIB 也是 n。
+          # 实测就是这么挂在 CONFIG_MT76x02_LIB 断言上的（MT7663U/MT7921U/MT7601U 名字里
+          # 没有小写字母，才侥幸没被这个坑打中）。所以 mt76 这一组一律直接改 .config。
+          set_conf_m() {
+            local s="$1"
+            if grep -q "^CONFIG_${s}=" out/.config; then
+              sed -i "s|^CONFIG_${s}=.*|CONFIG_${s}=m|" out/.config
+            elif grep -q "^# CONFIG_${s} is not set$" out/.config; then
+              sed -i "s|^# CONFIG_${s} is not set$|CONFIG_${s}=m|" out/.config
+            else
+              echo "CONFIG_${s}=m" >> out/.config
+            fi
+          }
+          set_conf_e() {
+            local s="$1"
+            if grep -q "^CONFIG_${s}=" out/.config; then
+              sed -i "s|^CONFIG_${s}=.*|CONFIG_${s}=y|" out/.config
+            elif grep -q "^# CONFIG_${s} is not set$" out/.config; then
+              sed -i "s|^# CONFIG_${s} is not set$|CONFIG_${s}=y|" out/.config
+            else
+              echo "CONFIG_${s}=y" >> out/.config
+            fi
+          }
+          set_conf_m CFG80211
+          set_conf_m MAC80211
           # WLAN_VENDOR_MEDIATEK 是 bool 厂商总开关，=y 只表示「允许提问」，
           # 不编任何代码；不给 y 的话 mediatek/Kconfig 整个不会被 source 进来。
-          scripts/config --file out/.config -e WLAN_VENDOR_MEDIATEK
+          set_conf_e WLAN_VENDOR_MEDIATEK
           # 只开 U（USB）变体：本机没有 PCIe 插槽、也没有可焊的 SDIO 触点，
           # 外接网卡只可能走 USB。（MT76_CORE / MT76_USB / MT76x02_LIB /
           # MT76x02_USB / MT76_CONNAC_LIB / MT76x0_COMMON / MT76x2_COMMON /
           # MT7615_COMMON / MT7663_USB_SDIO_COMMON / MT7921_COMMON 都是无 prompt
           # 的隐藏项，由下面这些可见项 select 出来，不用也不该手动设。）
-          scripts/config --file out/.config -m MT76x0U
-          scripts/config --file out/.config -m MT76x2U
-          scripts/config --file out/.config -m MT7663U
-          scripts/config --file out/.config -m MT7921U
-          scripts/config --file out/.config -m MT7601U
+          set_conf_m MT76x0U
+          set_conf_m MT76x2U
+          set_conf_m MT7663U
+          set_conf_m MT7921U
+          set_conf_m MT7601U
+          # 写入后立刻回读：名字被写错（大写/拼错）在这里就报出来，不用等 olddefconfig。
+          for s in CFG80211 MAC80211 MT76x0U MT76x2U MT7663U MT7921U MT7601U; do
+            grep -q "^CONFIG_${s}=m" out/.config || {
+              echo "::error::写入 .config 后仍没有 CONFIG_${s}=m（符号名可能被改坏了）"; exit 1; }
+          done
+          grep -q '^CONFIG_WLAN_VENDOR_MEDIATEK=y' out/.config || {
+            echo "::error::写入 .config 后仍没有 CONFIG_WLAN_VENDOR_MEDIATEK=y"; exit 1; }
+          echo "  mt76 配置已写入 .config（符号名大小写已保留）"
 
           # ---- 让 kernel release 精确等于 stock，否则 vendor 模块全部拒绝加载 ----
           # 内核 check_modinfo() 逐字节比较 vermagic；不匹配就 -ENOEXEC，
@@ -868,11 +902,12 @@ jobs:
           # ---- mt76 配置硬校验 ----
           # olddefconfig 会把「依赖不满足」的 =m 静默降级成未设置（不报错、不提示），
           # 结果就是「构建全绿、包里没有 .ko」。所以这里逐项断言，不许静默通过。
+          mt76_fail=0
           mt76_need_m() {
             for s in "$@"; do
               if ! grep -q "^CONFIG_${s}=m" out/.config; then
                 echo "::error::CONFIG_${s} 不是 m（实际：$(grep -m1 "^CONFIG_${s}=" out/.config || echo 未设置)）"
-                exit 1
+                mt76_fail=1
               fi
             done
           }
@@ -880,6 +915,9 @@ jobs:
                        MT76_CORE MT76_USB MT76x02_LIB MT76x02_USB MT76_CONNAC_LIB \
                        MT76x0_COMMON MT76x2_COMMON MT7615_COMMON MT7663_USB_SDIO_COMMON MT7921_COMMON \
                        MT76x0U MT76x2U MT7663U MT7921U MT7601U
+          { echo ""; echo "### mt76 配置（olddefconfig 之后实际落盘值）"; echo '```'
+            grep -E '^CONFIG_(WLAN_VENDOR_MEDIATEK|CFG80211|MAC80211|MT76|RFKILL|USB)=' out/.config
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -q '^CONFIG_WLAN_VENDOR_MEDIATEK=y' out/.config || {
             echo "::error::CONFIG_WLAN_VENDOR_MEDIATEK 不是 y：mediatek/Kconfig 不会被引入，mt76 根本不参与编译"
             exit 1; }
@@ -888,6 +926,7 @@ jobs:
             echo "::error::CFG80211/MAC80211 变成 =y 了：会顶掉 vendor 的 cfg80211.ko/mac80211.ko，内置 WiFi 必挂"
             exit 1
           fi
+          [ "$mt76_fail" -eq 0 ] || exit 1
           echo "::notice::mt76 配置确认：CFG80211/MAC80211 + 15 个 mt76 项均为 =m，厂商开关为 y"
 
           # KSU 的 Makefile 里：
