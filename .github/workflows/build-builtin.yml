@@ -1648,7 +1648,6 @@ jobs:
               CRC 和 vendor 的 cfg80211/mac80211 不一致，把 dmesg 发回来，按 vendor
               实际导出值对齐（已准备好提取工具，见仓库 tools/crc_dump.py）
           TXT
-          sed -i "s|$VERMAGIC_SAFE|$VERMAGIC|g" "$PKGDIR/README.txt" 2>/dev/null || true
           ZIPM="$DIST/PKG110-mt76-modules-$GITHUB_RUN_NUMBER.zip"
           rm -f "$ZIPM"
           ( cd "$DIST" && zip -r9 "$(basename "$ZIPM")" mt76-modules >/dev/null ) \
