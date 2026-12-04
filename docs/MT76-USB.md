@@ -57,5 +57,36 @@ KSU 模块包 `PKG110-mt76-ksu-27-legacy.zip`：装一次、重启、插上 OTG 
 ## 遗留
 
 - 模块签名失效（`sig_ok=0`）。本机未开 `MODULE_SIG_FORCE`，不影响加载。
-- 仅验证「模块能加载、系统不崩」。真实网卡的数据面（扫描 / 关联 / 加密 / 速率）尚未验证。
-- CI 尚未自动执行该修正；当前包是本地用 run 27 产物改写后重打的。
+- **数据面完全未验证**：attach → wiphy 注册 → 扫描 → 关联 → 加密 → 速率，一个都没验过。
+- CI 已会自动做该修正并复核（见 workflow「打包 mt76 模块包 + KSU 模块」步）。
+- 测试用网卡实测为 **MT7612U**（USB `0e8d:7612`，`ASIC revision 76120044`），走 `mt76x2u`。
+- 固件（linux-firmware，2024 年后路径已迁移到 `mediatek/` 子目录）：
+  - `mediatek/mt7662_rom_patch.bin`（26,350 B）
+  - `mediatek/mt7662.bin`（81,908 B）
+
+## 2026-12-03 实机事故记录（必须读）
+
+**经过**：在 15 个模块 insmod 成功、`mt76x2u` 已绑定真实 MT7612U 但 probe 因缺固件反复失败（`error -2`）的状态下，
+继续把固件放到 `/data/vendor/firmware/update`、`/mnt/vendor/persist/copy` 并 `chcon`，
+随后设备直接关机；重启后能进锁屏、输密码后卡死，进不了桌面。用户重刷分区后恢复（活动槽位 B → A，仍是 GKI，旧版本）。
+
+**事实核对**：那条 `setenforce 0` + `authorized` 0→1 的命令**实际没有执行**（工具调用标签写错被丢弃）。
+事故发生时 SELinux 一直是 `Enforcing`。所以 SELinux 不是这次的原因。
+
+**可能原因（未定论，日志已随重刷丢失）**：
+
+1. 驱动半初始化 + 反复 probe：`mt76x2u` 读到了 ASIC 版本却每次在固件处失败退出，模块一直挂着，设备停在脏状态；
+2. OTG 供电：崩溃前 `OPLUS_CHG[ADSP] oplus_otg_status_check_work` 反复打印（`batt_current = 0`），外接 hub + 网卡是真实负载。
+
+**结论**：本项目的验证边界是「模块能加载、系统不崩」。**不能**据此认为数据面安全。
+
+## 恢复/继续前的硬性规则
+
+1. 禁止在实机上为了避免 firmware `-13` 就去 `setenforce 0`；正确做法是把固件放到内核/ueventd 都能读的标签下，或走 KSU 模块 + `post-fs-data.sh` 指定路径。
+2. 禁止在未验证数据面的前提下，把驱动绑到真实网卡后继续做别的实验；要么一次做完并准备好日志回捞，要么不做。
+3. 只在「随时能重刷」的条件下做联机实验；e-fuse 已熔断，刷机只能平刷/升级，TWRP 不可用，唯一刷入路径是 SukiSU Nova 管理器。
+4. 继续时可用的现成物：
+   - `/sdcard/Download/PKG110-mt76-ksu-27-legacy.zip`（15 个模块 + 已修正门禁值，KSU 模块形态）
+   - `/sdcard/Download/mt76fw/`（mt7662 两个固件）
+   - 仓库 commit `738632e`、本文档
+5. 若要再试，最小步骤：宽容模式 → 设固件路径到固件真实所在目录 → insmod 15 个（顺序见 `load-mt76.sh`）→ 插入网卡 → `iw dev` 看接口。任一步异常立刻停，不要继续叠加操作。
